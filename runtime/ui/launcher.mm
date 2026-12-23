@@ -97,7 +97,7 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 #endif
 
 // The version this build is (also names the release files; Makefile / tools/bundle_macos.sh / make_dmg.sh read it).
-#define DAWNPEAK_VERSION "0.4.1-alpha.4"
+#define DAWNPEAK_VERSION "1.0.0"
 extern "C" const char *rt_version(void) { return DAWNPEAK_VERSION; }  // (the title screen's version line: fs.c)
 
 // ------------------------------------------------------------------ game files
