@@ -27,16 +27,27 @@ the game.
 - **About 12 GB of free space**: 3 for the build tools, 3 for the build, and 6 more only if your game files are on another
   drive (on the same drive they are linked, not copied).
 
-## Build and play
+## Run it from a release
 
-1. Download this repository to a folder whose path has no spaces, such as `C:\Games\Dawnpeak`.
-2. Drop your game folder on **`build.bat`** (or run `build.bat D:\path\to\game`). The first time, it offers to install the
-   build tools (MSYS2 and Python 3.12).
-3. Start **`play.bat`**.
+A release has Dawnpeak's source, not a finished game: your PC builds the game once, from your own copy.
 
-The build took 9 minutes on a 22-thread laptop with 16 GB of memory; an older PC can need much longer. If it stops, run
-`build.bat` again: it goes on where it was. After updating the repository, `build.bat` alone rebuilds what changed.
-`play.bat --config` opens the configuration screen instead of the game.
+1. Open [Releases](https://github.com/SwarritSrivastava/Dawnpeak/releases/latest) and, under **Assets**, download
+   **Source code (zip)**.
+2. Extract the whole zip (right-click it, **Extract All**) to a folder whose path has no spaces, such as `C:\Games`. Don't
+   start anything from inside the zip.
+3. Open the extracted folder and drop your own game folder, the one with `exefs` and `romfs` inside, on **`build.bat`**. If
+   Windows warns about an unknown publisher, choose **More info**, then **Run anyway**.
+4. The first time, it asks to install the build tools (MSYS2 and Python 3.12). Press **Y**. This needs the internet.
+5. Wait for `Done in ... min. Start the game with play.bat`. It takes about 10 minutes on a 22-thread laptop with 16 GB of
+   memory; an older PC can need much longer. If it stops, run `build.bat` again: it goes on where it was.
+6. Start **`play.bat`**. From now on this is all you need. `play.bat --config` opens the configuration screen instead.
+
+**Updating to a newer release:** extract it to a new folder, copy `save/` over from the old one, and `dawnpeak.ini` if it is
+there (it holds your settings, once you change one). Then do steps 3 to 6 again. Delete the old folder only once your save
+loads in the new one.
+
+**From a clone of this repository** the steps are the same from step 3 on. After pulling changes, run `build.bat` without a
+folder: it rebuilds what changed.
 
 More detail, and what to do when something fails: [docs/BUILD.md](docs/BUILD.md).
 
