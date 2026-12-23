@@ -1,0 +1,416 @@
+# Dawnpeak build (build.bat / tools/build_game.py run this for you)
+# Windows: MSYS2 UCRT64 shell (see docs/BUILD.md), clang + Vulkan renderer.
+# Linux: clang + Vulkan renderer, x86-64 or aarch64 (untested with this game).
+UNAME := $(shell uname -s)
+comma := ,
+ifneq ($(filter MINGW% MSYS% CYGWIN% Windows_NT,$(UNAME) $(OS)),)
+PLATFORM := windows
+else
+PLATFORM := linux
+endif
+
+# Linux: ARCH (x86_64 / aarch64, default this machine's) picks the target, separately from PLATFORM. The generated code
+# differs per arch (AArch64 hosts run the guest's FP/SIMD as inline asm, others use the portable C of simd.h), so a
+# cross build has its own generated-<arch>/ and build/<arch>/; SYSROOT is the target's root filesystem (headers, libs).
+GEN      ?= generated
+ifeq ($(PLATFORM),linux)
+HOSTARCH := $(patsubst arm64,aarch64,$(shell uname -m))
+ARCH     ?= $(HOSTARCH)
+ifneq ($(ARCH),$(HOSTARCH))
+CROSS    := --target=$(ARCH)-linux-gnu $(if $(SYSROOT),--sysroot=$(SYSROOT))
+GEN      := generated-$(ARCH)
+B        ?= build/$(ARCH)
+endif
+GENSIMD  := --simd $(if $(filter aarch64,$(ARCH)),asm,c)
+endif
+
+# B: build dir. DEPS: prefix with SDL3 / FFmpeg instead of the system's (make deps-windows).
+B         ?= build
+DEPS      ?=
+CC       := clang $(CROSS)
+CXX      := clang++ $(CROSS)
+IMGUI    := third_party/imgui
+GENFLAGS := -O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -Iruntime
+# The start screen's zig cc reads -O1 as its own "fast" mode (clang -O2 with the loop and SLP vectorizers) and adds
+# debug info and frame pointers: these give it what clang -O1 builds here, in a third less time (runtime/gamebuild.c)
+GENFLAGS_ZIG := -Xclang $(filter -O%,$(GENFLAGS)) -fno-vectorize -fno-slp-vectorize -g0 -fomit-frame-pointer
+
+# The game code (made by `make gen` from your own game files) is its own library next to the app (runtime/gamelib.h);
+# the app itself holds none of it. $(GEN)/layout.c, then a folder per module (main, subsdk*, sdk)
+GEN_SRC  := $(wildcard $(GEN)/*.c) $(wildcard $(GEN)/*/*.c)
+GEN_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(patsubst $(GEN)/%,%,$(GEN_SRC))) $(B)/obj/tools/gamelib_entry.o
+RT_SRC   := $(filter-out runtime/control.c runtime/control_game.c,$(wildcard runtime/*.c)) \
+            runtime/control.c runtime/control_game.c $(wildcard runtime/hle/*.c) $(wildcard runtime/services/*.c) \
+            $(wildcard runtime/nvn/*.c) $(wildcard runtime/nvn/maxwell/*.c) runtime/platform/$(PLATFORM).c
+RT_HDRS  := $(wildcard runtime/*.h) $(wildcard runtime/platform/*.h) $(wildcard runtime/nvn/*.h) \
+            $(wildcard runtime/nvn/maxwell/*.h) $(wildcard runtime/nvn/vulkan/*.h) $(wildcard runtime/ui/*.h) \
+            $(wildcard runtime/services/*.h)
+UI_SRC   := $(wildcard runtime/ui/*.mm)
+UI_OBJ   := $(patsubst runtime/%.mm,$(B)/rt/%.o,$(UI_SRC))
+IMGUI_OBJ := $(B)/imgui/imgui.o $(B)/imgui/imgui_draw.o $(B)/imgui/imgui_tables.o $(B)/imgui/imgui_widgets.o \
+             $(B)/imgui/imgui_impl_sdl3.o
+
+ifeq ($(PLATFORM),linux)
+EXE      := $(B)/dawnpeak
+DEPINC   := $(if $(DEPS),-I$(DEPS)/include,$(shell pkg-config --cflags libavformat 2>/dev/null))  # (openSUSE has them in /usr/include/ffmpeg)
+ifeq ($(ARCH),x86_64)
+GENARCH  ?= -march=x86-64-v3  # as on Windows: AVX2 + FMA for the lifted FP/SIMD code (checked at startup)
+GENARCH_COMPAT ?= -march=x86-64-v2  # CPUs without them (GAMELIB_ID_COMPAT below)
+endif
+GENFLAGS += $(GENARCH) -fPIC
+OSFLAGS  := -Wno-format  # (%llx for uint64_t, which is unsigned long here: the same size)
+# shaderc is libshaderc.so on Debian / Ubuntu and libshaderc_shared.so on Fedora, Arch and a shaderc built from source:
+# tools/linux/build_deps.sh builds only the shaderc_shared target, so a DEPS prefix has no libshaderc.so at all - -lshaderc
+# there would silently fall through to the system path, where Arch's shaderc package has a static libshaderc.a that is
+# only the C wrapper (undefined shaderc_util symbols at the real link). A DEPS prefix therefore links -lshaderc_shared.
+# Elsewhere pkg-config knows the name. Without a .pc, the probe links an executable that calls shaderc and tries
+# -lshaderc_shared before -lshaderc, so an incomplete static libshaderc.a is rejected at probe time too. A shared-only
+# probe cannot do that: a shared link keeps undefined symbols and only the executable link or run fails.
+SHADERC_TEST := extern void *shaderc_compiler_initialize(void); int main(void){return shaderc_compiler_initialize()==0;}
+SHADERC  ?= $(if $(DEPS),-lshaderc_shared,$(or $(shell pkg-config --libs shaderc 2>/dev/null),\
+             $(shell echo '$(SHADERC_TEST)' | $(CC) -x c - -lshaderc_shared -o /dev/null 2>/dev/null && echo -lshaderc_shared),\
+             $(shell echo '$(SHADERC_TEST)' | $(CC) -x c - -lshaderc -o /dev/null 2>/dev/null && echo -lshaderc),-lshaderc))
+# -rdynamic: crash backtraces name host functions (runtime/platform/linux.c)
+LDFLAGS  := -fuse-ld=lld -rdynamic $(if $(DEPS),-L$(DEPS)/lib) -lSDL3 -lavformat -lavcodec -lavutil -lswscale \
+            -lvulkan $(SHADERC) -lz -lpthread -ldl -lm
+BACKEND_SRC := $(wildcard runtime/nvn/vulkan/*.c) $(wildcard runtime/nvn/vulkan/*.cpp)
+BACKEND_OBJ := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/%.o,$(BACKEND_SRC)))
+IMGUI_OBJ += $(B)/imgui/imgui_impl_vulkan.o
+UIFLAGS  := -x c++  # the .mm UI sources are plain C++ apart from __APPLE__ blocks
+GAMELIB  := $(B)/swgame.so
+GAMELIB_LDFLAGS := -shared -fuse-ld=lld  # (the runtime functions it calls: the app's own, -rdynamic)
+GAMELIB_SHARED := -shared
+else
+EXE      := $(B)/dawnpeak.exe
+DEPINC   := $(if $(DEPS),-I$(DEPS)/include)
+OSFLAGS  := -D_FILE_OFFSET_BITS=64 -D_POSIX_THREAD_SAFE_FUNCTIONS -D_CRT_RAND_S -DWIN32_LEAN_AND_MEAN -DNOMINMAX
+GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA for the lifted FP/SIMD code (simd.h)
+GENARCH_COMPAT ?= -march=x86-64-v2  # CPUs without them (GAMELIB_ID_COMPAT below)
+GENFLAGS += -D_FILE_OFFSET_BITS=64 $(GENARCH)
+# --stack: every thread's default stack, reserved (committed as it grows): 256 MB, the guest threads' recursion runs on
+# it (runtime/kernel.c thread_start)
+LDFLAGS  := -fuse-ld=lld -Wl,--stack,268435456 $(if $(DEPS),-L$(DEPS)/lib) -lSDL3 -lavformat -lavcodec -lavutil -lswscale \
+            -lvulkan-1 -lwinmm -lole32 -lshell32 -lcomdlg32 -luuid -lshaderc_shared -lpdh -lws2_32 -l:libz.a \
+            $(if $(RELEASE),-Wl$(comma)--subsystem$(comma)windows)  # release: no console window (log -> dawnpeak.log)
+BACKEND_SRC := $(wildcard runtime/nvn/vulkan/*.c) $(wildcard runtime/nvn/vulkan/*.cpp)
+BACKEND_OBJ := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/%.o,$(BACKEND_SRC)))
+BACKEND_OBJ += $(B)/rt/platform/windows_rc.o  # the .exe's icon (Explorer, taskbar)
+WINDRES  ?= windres
+IMGUI_OBJ += $(B)/imgui/imgui_impl_vulkan.o
+UIFLAGS  := -x c++ $(OSFLAGS)  # the .mm UI sources are plain C++ apart from __APPLE__ blocks
+GAMELIB  := $(B)/swgame.dll
+# the runtime functions it calls: exported by the .exe, linked through its import library
+LDFLAGS  += -Wl,--export-all-symbols -Wl,--out-implib,$(B)/dawnpeak.dll.a
+GAMELIB_LDFLAGS := -shared -fuse-ld=lld $(B)/dawnpeak.dll.a
+GAMELIB_SHARED := -shared  # (+ the import library: runtime/gamebuild.c)
+# "Dawnpeak Configuration.exe" in the release: starts dawnpeak.exe --config (runtime/platform/windows_config.c)
+CONFIG_EXE := $(B)/dawnpeak-config.exe
+endif
+
+# GAMELIB_ID: what the game code library is built from (the generator, the headers it is compiled against, the
+# flags). A library with another id is rebuilt by the start screen, never loaded.
+GAMELIB_SRCS := tools/gen.py tools/lifter.py tools/analyze.py tools/nso.py tools/passes.py \
+                tools/simd_c.py tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
+                runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/simd_softfma.h runtime/gamelib.h
+GAMELIB_SRCS += tools/layout.py
+GAMELIB_ID := $(shell (cat $(GAMELIB_SRCS); echo '$(strip $(GENFLAGS))'; echo '$(GENFLAGS_ZIG)') | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
+# The compatible target (#9): x86-64 CPUs without AVX2 / FMA / BMI2 get the game code built with GENARCH_COMPAT in
+# place of GENARCH (no -mfma: simd.h's fma is runtime/simd_softfma.h, slower). The start screen builds the one the CPU
+# runs (runtime/gamelib.h gamelib_compat); its id differs, so neither library is ever loaded in place of the other.
+# `make` builds the GENARCH one.
+ifneq ($(strip $(GENARCH)),)
+ifneq ($(strip $(GENARCH_COMPAT)),)
+GENFLAGS_COMPAT := $(subst $(strip $(GENARCH)),$(strip $(GENARCH_COMPAT)),$(GENFLAGS))
+GAMELIB_ID_COMPAT := $(shell (cat $(GAMELIB_SRCS); echo '$(strip $(GENFLAGS_COMPAT))'; echo '$(GENFLAGS_ZIG)') | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
+GAMELIB_TARGETS := -DGAMELIB_ARCH='"$(strip $(GENARCH))"' -DGAMELIB_ARCH_COMPAT='"$(strip $(GENARCH_COMPAT))"' \
+                   -DGAMELIB_ID_COMPAT='"$(GAMELIB_ID_COMPAT)"'
+endif
+endif
+
+# TRANSLATOR_ID / SPIRV_ID: what translated shaders and their SPIR-V are made from (the Maxwell translator, the
+# GLSL -> SPIR-V step). The shader caches (cache/xlate, cache/spirv, the pipeline cache and list) are kept while these
+# stay the same, so builds that do not touch those sources keep them.
+TRANSLATOR_SRCS := runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h
+TRANSLATOR_ID := $(shell cat $(TRANSLATOR_SRCS) | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
+SPIRV_ID := $(shell cat runtime/nvn/vulkan/spirv.c | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
+
+# SW_SOURCE: the source this build is made from, in the log's first line (runtime/main.c): its commit and tree, and
+# "modified" when the runtime, the tools or this Makefile differ from them ("unknown" outside a git checkout). A
+# commit published to test has the tree of the local commit it was made from. $(B)/source_id follows it, so main.o is
+# rebuilt when it changes.
+comma    := ,
+SW_SOURCE := $(or $(shell git log -1 --format='commit %h, tree %t' 2>/dev/null),unknown)$(if $(shell git status --porcelain --untracked-files=no -- runtime tools Makefile 2>/dev/null),$(comma) modified)
+$(shell mkdir -p $(B) && [ "$$(cat $(B)/source_id 2>/dev/null)" = '$(SW_SOURCE)' ] || echo '$(SW_SOURCE)' > $(B)/source_id)
+
+RT_OBJ   := $(patsubst runtime/%.c,$(B)/rt/%.o,$(RT_SRC))
+RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn -isystem third_party -isystem third_party/stb $(DEPINC) $(OSFLAGS)
+CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn -isystem third_party -Ithird_party/stb $(DEPINC)
+
+.DEFAULT_GOAL := all
+
+all: $(EXE) $(CONFIG_EXE) $(if $(strip $(GEN_SRC)),$(GAMELIB))  # (GEN_SRC is a space when there is no generated/)
+
+$(B)/obj/%.o: $(GEN)/%.c runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/simd_softfma.h  # (cpu.h includes them)
+	@mkdir -p $(dir $@)
+	@$(CC) $(GENFLAGS) -c $< -o $@
+$(B)/obj/layout.o: runtime/gamelib.h
+
+$(B)/obj/tools/gamelib_entry.o: tools/gamelib_entry.c $(GAMELIB_SRCS) Makefile  # (the id: the flags are in here too)
+	@mkdir -p $(dir $@)
+	$(CC) $(GENFLAGS) -DGAMELIB_ID='"$(GAMELIB_ID)"' -c $< -o $@
+$(B)/rt/nvn/maxwell/translate.o: RTFLAGS += -DTRANSLATOR_ID='"$(TRANSLATOR_ID)"'
+$(B)/rt/nvn/vulkan/spirv.o: RTFLAGS += -DSPIRV_ID='"$(SPIRV_ID)"'
+$(B)/rt/main.o: $(B)/source_id
+$(B)/rt/main.o: RTFLAGS += -DSW_SOURCE='"$(SW_SOURCE)"'
+$(B)/rt/gamelib.o: $(GAMELIB_SRCS) Makefile
+$(B)/rt/gamelib.o: RTFLAGS += -DGAMELIB_ID='"$(GAMELIB_ID)"' $(GAMELIB_TARGETS)
+# the start screen's build of it (runtime/gamebuild.c) uses the same flags
+$(B)/rt/gamebuild.o: $(GAMELIB_SRCS) Makefile
+$(B)/rt/gamebuild.o: RTFLAGS += -DGAMELIB_CFLAGS='"$(strip $(filter-out -Iruntime,$(GENFLAGS)))"' \
+                                $(if $(GENFLAGS_COMPAT),-DGAMELIB_CFLAGS_COMPAT='"$(strip $(filter-out -Iruntime,$(GENFLAGS_COMPAT)))"') \
+                                -DGAMELIB_ZIGFLAGS='"$(GENFLAGS_ZIG)"' -DGAMELIB_SHARED='"$(GAMELIB_SHARED)"'
+
+# Windows guarded memory scans use SEH.
+$(B)/rt/memscan_os.o: RTFLAGS += -fms-extensions
+
+$(B)/rt/%.o: runtime/%.c $(RT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+# SMAA (third_party/smaa, MIT): the reference shader as a C string for runtime/nvn/smaa_data.c (both backends build
+# their passes from it); the non-ASCII bytes in its comments become '?', and its CRLF line ends plain LF (a CR left in
+# the string literals ends them early in clang)
+$(B)/inc/smaa_hlsl.inc: third_party/smaa/SMAA.hlsl
+	@mkdir -p $(dir $@)
+	LC_ALL=C tr -d '\r' < $< | LC_ALL=C tr '\200-\377' '?' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' > $@
+$(B)/rt/nvn/smaa_data.o: $(B)/inc/smaa_hlsl.inc
+$(B)/rt/nvn/smaa_data.o: RTFLAGS += -I$(B)/inc -Ithird_party/smaa/Textures
+
+$(B)/rt/%.o: runtime/%.cpp $(RT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(OSFLAGS) -c $< -o $@
+
+# linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file. The temp file keeps
+# the real name (in a
+# folder of its own): on Windows the import library records the name the game code library loads it by.
+$(EXE): $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ) $(IMGUI_OBJ)
+	@mkdir -p $(dir $@)link
+	$(CXX) -o $(dir $@)link/$(notdir $@) $^ $(LDFLAGS)
+	mv -f $(dir $@)link/$(notdir $@) $@
+
+# its id file (<library>.id) says what it was built from without loading it (runtime/gamelib.c)
+$(GAMELIB): $(GEN_OBJ) | $(EXE)
+	@mkdir -p $(dir $@)
+	$(file >$@.rsp,$^)
+	$(CC) $(GAMELIB_LDFLAGS) -o $@.tmp @$@.rsp
+	@rm -f $@.rsp
+	mv -f $@.tmp $@
+	echo $(GAMELIB_ID) > $@.id
+
+$(B)/rt/ui/i18n.o: $(wildcard runtime/ui/i18n/*.inc) runtime/ui/i18n.h
+$(B)/rt/ui/%.o: runtime/ui/%.mm $(RT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(UIFLAGS) -c $< -o $@
+
+$(B)/imgui/%.o: $(IMGUI)/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/imgui/imgui_impl_%.o: $(IMGUI)/backends/imgui_impl_%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+# Python: tools/venv (Linux: bin/python, Windows: Scripts/python.exe)
+PY := $(firstword $(wildcard tools/venv/bin/python) $(wildcard tools/venv/Scripts/python.exe))
+
+GEN_PY_RUN = cd tools && ../$(PY) gen.py
+GEN_MODULES := main subsdk0 subsdk1 sdk
+# every module of the exefs, at the addresses tools/layout.py gives them (each on its own: `make -j4 gen` runs them together)
+gen: $(GEN_MODULES:%=gen-%)
+gen-layout:
+	$(GEN_PY_RUN) layout ../extracted/exefs ../$(GEN)
+gen-%: gen-layout
+	$(GEN_PY_RUN) $* ../extracted/exefs/$* ../$(GEN)/layout.txt ../$(GEN)/$* \
+	    $(if $(filter main,$*),,--hle ../runtime/hle/hle_symbols.txt) $(GENSIMD)
+
+gen-objs: $(GEN_OBJ)
+
+# Runtime objects only (no generated code, no link): quick compile check
+runtime-objs: $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ)
+
+$(B)/rt/platform/windows_rc.o: runtime/platform/windows.rc runtime/platform/windows.manifest docs/icon/icon.ico
+	@mkdir -p $(dir $@)
+	$(WINDRES) -I docs/icon -I runtime/platform -O coff $< -o $@
+
+$(B)/rt/platform/windows_config.o: runtime/platform/windows_config.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall $(OSFLAGS) -c $< -o $@
+$(B)/dawnpeak-config.exe: $(B)/rt/platform/windows_config.o $(B)/rt/platform/windows_rc.o
+	$(CC) -o $@ $^ -fuse-ld=lld -Wl,--subsystem,windows
+
+VERSION  := $(shell sed -n 's/^\#define DAWNPEAK_VERSION "\(.*\)"/\1/p' runtime/ui/launcher.mm)
+
+# Windows: build/dist/Dawnpeak-<version>-windows.zip, top folder "Dawnpeak/": the exe, what the start screen
+# builds the game code with on the player's machine (make gen-helper, tools/fetch_zig.sh slimmed by
+# tools/zig_slim.sh: its runtime built ahead of time, gamelib-src/, the exe's import library)
+# and the DLLs they load (runs without MSYS2). No game code. The exe is a release build in $(WIN_B):
+# linked against the LGPL FFmpeg from `make deps-windows` (MSYS2's is a GPLv3 build) and without a console window
+# (RELEASE=1: the log goes to dawnpeak.log next to the exe, fatal errors show a message box). Its DLLs are looked up
+# with build/deps-win/bin first (the FFmpeg DLL names are the same as MSYS2's GPL ones). vulkan-1.dll is left
+# out: every Vulkan driver installs the loader in System32. Saves and game files go next to the exe at run time.
+# Needs: Windows 10+ x64, a Vulkan 1.3 driver, an SSE4.2 CPU (GENARCH_COMPAT x86-64-v2; checked at startup).
+DIST     := build/dist/Dawnpeak
+WIN_B    := build/win-release
+deps-windows:
+	tools/build_deps_windows.sh
+dist:
+	@[ -f build/deps-win/lib/libavcodec.dll.a ] || { echo "make deps-windows first (LGPL FFmpeg)"; exit 1; }
+	@[ -d build/helper/swgen ] || { echo "make gen-helper first (the game code generator)"; exit 1; }
+	@! find tools -maxdepth 1 -name '*.py' -newer build/helper/swgen/swgen.exe | grep -q . || \
+	    { echo "make gen-helper first: tools/*.py changed since build/helper/swgen was frozen"; exit 1; }
+	@[ -x build/zig/zig.exe ] || { echo "tools/fetch_zig.sh first (the compiler)"; exit 1; }
+	$(MAKE) B=$(WIN_B) DEPS=$(CURDIR)/build/deps-win RELEASE=1 $(WIN_B)/dawnpeak.exe $(WIN_B)/dawnpeak-config.exe
+	! nm $(WIN_B)/dawnpeak.exe | grep ' f_70' >/dev/null  # (no game code inside)
+	rm -rf build/dist && mkdir -p "$(DIST)/gamelib-src"
+	cp $(WIN_B)/dawnpeak.exe $(WIN_B)/dawnpeak.dll.a "$(DIST)/"
+	cp $(WIN_B)/dawnpeak-config.exe "$(DIST)/Dawnpeak Configuration.exe"
+	tools/zig_slim.sh $(strip $(filter-out -Iruntime,$(GENFLAGS))) \
+	    $(if $(GENFLAGS_COMPAT),-- $(strip $(filter-out -Iruntime,$(GENFLAGS_COMPAT))))  # (zig, its runtime built ahead of time)
+	cp -R build/helper/swgen "$(DIST)/"
+	cp -R build/zig-slim "$(DIST)/zig"
+	cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/simd_softfma.h runtime/gamelib.h tools/gamelib_entry.c \
+	    runtime/hle/hle_symbols.txt "$(DIST)/gamelib-src/"
+	cp docs/icon/icon_1024.png "$(DIST)/icon.png"
+	cp third_party/fonts/FiraSans/FiraSans-SemiBold.ttf third_party/fonts/FiraSans/FiraSans-Medium.ttf "$(DIST)/"  # (menus, OFL)
+	cp third_party/fonts/FiraSans/OFL.txt "$(DIST)/FiraSans-OFL.txt"
+	cp third_party/fonts/NotoSansThai/NotoSansThai-Medium.ttf "$(DIST)/"  # (Thai menus, OFL)
+	cp third_party/fonts/NotoSansThai/OFL.txt "$(DIST)/NotoSansThai-OFL.txt"
+	mkdir "$(DIST)/colour-luts" && cp third_party/luts/*.cube third_party/luts/README.md "$(DIST)/colour-luts/"  # (CC0: Video > Colour)
+	cp README.md LICENSE "$(DIST)/"  # (licenses and source links of the bundled components: README "License")
+	PATH="$(CURDIR)/build/deps-win/bin:$$PATH" ldd $(WIN_B)/dawnpeak.exe | awk '(/ucrt64/ || /deps-win/) && !/vulkan-1/ {print $$3}' | sort -u | \
+	    xargs -I{} cp -u {} "$(DIST)/"
+	! ls "$(DIST)" | grep -iE 'x264|x265|xvid|postproc'  # (no GPL codec libraries in the release)
+	! ls "$(DIST)" | grep -i splash  # (no start screen picture: the player's own, never shipped)
+	cd build/dist && if command -v zip >/dev/null; then zip -qr "Dawnpeak-$(VERSION)-windows.zip" "Dawnpeak"; \
+	    else /c/Windows/System32/tar.exe -a -cf "Dawnpeak-$(VERSION)-windows.zip" "Dawnpeak"; fi
+	@echo "build/dist/Dawnpeak-$(VERSION)-windows.zip"
+
+# The game code generator as a standalone helper, so players need no Python: build/helper/swgen/ (swgen[.exe] +
+# _internal/), frozen by PyInstaller from tools/swgen.spec in its own venv (build/gen-venv). Shipped as swgen/ next to
+# the exe. The start screen's setup runs it on the player's own
+# game files (runtime/gamebuild.c). PyInstaller only builds for the OS it runs on.
+# Windows x86-64: from the MSYS2 shell with a python.org CPython 3.12 (prebuilt unicorn / capstone wheels), e.g.
+#   make gen-helper GEN_PY="/c/Users/<you>/AppData/Local/Programs/Python/Python312/python.exe"
+GEN_PY    ?= py -3.12
+GEN_VPY   := build/gen-venv/Scripts/python.exe
+
+gen-helper: build/gen-venv/.ok
+	$(if $(filter windows,$(PLATFORM)),USERPROFILE="$$(cygpath -w ~ 2>/dev/null || echo $$HOME)") \
+	$(GEN_VPY) -m PyInstaller --noconfirm --clean --log-level WARN --distpath build/helper --workpath build/pyinstaller \
+	    tools/swgen.spec
+	$(if $(filter windows,$(PLATFORM)),$(GEN_VPY) tools/pe_no_cfg.py build/helper/swgen/swgen.exe)
+	@du -sh build/helper/swgen
+
+build/gen-venv/.ok:
+	$(GEN_PY) -m venv build/gen-venv
+	$(GEN_VPY) -m pip install -q -r tools/requirements.txt pyinstaller==6.22.3
+	touch $@
+
+.PHONY: all gen gen-layout gen-helper gen-objs runtime-objs deps-windows dist
+
+build/test_romfs: tools/test_romfs.c runtime/romfs_build.c runtime/romfs_image.c runtime/romfs_build.h runtime/romfs_image.h
+	clang -O1 -Iruntime -o $@ tools/test_romfs.c runtime/romfs_build.c runtime/romfs_image.c -lpthread
+
+$(B)/test_bind_capture: tools/test_bind_capture.c runtime/hle/bindings.c runtime/input_bind.h
+	@mkdir -p $(B)
+	$(CC) -O1 -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_bind_capture.c runtime/hle/bindings.c -lSDL3
+
+test-bind-capture: $(B)/test_bind_capture
+	$(B)/test_bind_capture
+
+.PHONY: test-bind-capture
+
+$(B)/test_pc_controls: tests/test_pc_controls.c runtime/hle/input.c runtime/hle/bindings.c runtime/settings.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -ffunction-sections -fdata-sections -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime -isystem third_party -o $@ $< -fuse-ld=lld -Wl,--gc-sections $(if $(filter windows,$(PLATFORM)),-Wl$(comma)--exclude-all-symbols) -lSDL3 -lm
+
+$(B)/test_pc_settings: tests/test_pc_settings.c runtime/settings.c runtime/settings.h runtime/hle/bindings.c
+	@mkdir -p $(dir $@)
+	$(CC) -O1 -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime -o $@ $< -lSDL3 -lm
+
+test-pc-controls: $(B)/test_pc_controls $(B)/test_pc_settings
+	$(B)/test_pc_controls
+	printf 'settings_version = 3\nantialias = taa\npc_cursor = 1\nupscaler = fsr3\n' > $(B)/test_pc_settings.ini
+	$(B)/test_pc_settings $(B)/test_pc_settings.ini first
+	$(B)/test_pc_settings $(B)/test_pc_settings.ini second
+
+.PHONY: test-pc-controls
+
+$(B)/test_vibration: tools/test_vibration.c runtime/hle/vibration.c runtime/vibration.h runtime/services/hid_set.c
+	@mkdir -p $(B)
+	$(CC) -O1 -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_vibration.c -lpthread -lm
+
+test-vibration: $(B)/test_vibration
+	$(B)/test_vibration
+
+.PHONY: test-vibration
+
+# The input test includes input.c; discard its unused HLE functions and their runtime dependencies.
+$(B)/test_input_focus: tools/test_input_focus.c runtime/hle/input.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_input_focus.c \
+	    -Wl$(comma)--gc-sections $(if $(DEPS),-L$(DEPS)/lib) -lSDL3 -lm
+
+test-input-focus: $(B)/test_input_focus
+	$(B)/test_input_focus
+
+.PHONY: test-input-focus
+
+$(B)/test_swkbd: tools/test_swkbd.c runtime/hle/swkbd.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -std=gnu11 -Wall -Wextra -Werror $(OSFLAGS) -Iruntime -o $@ tools/test_swkbd.c
+
+test-swkbd: $(B)/test_swkbd
+	$(B)/test_swkbd
+
+.PHONY: test-swkbd
+
+$(B)/test_game_file_size: tools/test_game_file_size.c runtime/game_file_size.c runtime/game_file_size.h runtime/game_files.h
+	@mkdir -p $(B)
+	$(CC) -O1 -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_game_file_size.c runtime/game_file_size.c
+
+test-game-file-size: $(B)/test_game_file_size
+	$(B)/test_game_file_size
+
+$(B)/test_file_size_cache: tools/test_file_size_cache.cpp runtime/ui/file_size_cache.mm runtime/ui/file_size_cache.h runtime/game_file_size.h
+	@mkdir -p $(B)
+	$(CXX) -O1 -Wall -std=c++17 $(OSFLAGS) -Iruntime -o $@ tools/test_file_size_cache.cpp -lpthread
+
+test-file-size-cache: $(B)/test_file_size_cache
+	$(B)/test_file_size_cache
+
+.PHONY: test-game-file-size test-file-size-cache
+
+# the command layer of the control endpoint (who may run what, the queue, the text)
+$(B)/test_control: tools/test_control.c runtime/control.c runtime/control.h
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_control.c runtime/control.c -lpthread -lm \
+	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
+
+test-control: $(B)/test_control
+	env -u DAWNPEAK_CONTROL -u DAWNPEAK_DEV $(B)/test_control
+	env -u DAWNPEAK_CONTROL DAWNPEAK_DEV=1 $(B)/test_control dev
+
+.PHONY: test-control
+
+# the in-game console's lines, history and completion
+$(B)/test_console_core: tools/test_console_core.c runtime/console_core.c runtime/console_core.h
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_console_core.c runtime/console_core.c
+
+test-console: $(B)/test_console_core
+	$(B)/test_console_core
+
+.PHONY: test-console
+
+
