@@ -2,7 +2,8 @@
 
 > [!IMPORTANT]
 > **You must have your own copy of the game. Dawnpeak does nothing without it.** This repository has none of it: no game
-> files, no code made from them, none of its artwork, sound or fonts, no keys, and no way to get these. Please don't ask for them.
+> files, no code made from them, none of its sound or fonts, no keys, and no way to get these. Please don't ask for them.
+> The only pictures of it are the screenshots below.
 
 Dawnpeak is a static recompiler and a runtime for one Nintendo Switch game. On your PC, it translates the code in your own
 extracted copy to C, compiles that and runs it natively on Vulkan. The result is made from your copy, for your use only.
@@ -10,6 +11,15 @@ extracted copy to C, compiles that and runs it natively on Vulkan. The result is
 The game it works with is *Pokémon Legends: Arceus*, version 1.1.1. Dawnpeak is an unofficial fan project. It is not affiliated
 with, endorsed by or sponsored by Nintendo, Creatures Inc., GAME FREAK inc. or The Pokémon Company, which own that name and
 the game.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![The player in front of a village, with keyboard prompts on screen](docs/images/village.jpg) | ![The player running past a wooden house](docs/images/running.jpg) |
+| ![The controls page of the menu: a keyboard, a mouse and the key for each action](docs/images/controls.jpg) | ![The video page of the menu](docs/images/video.jpg) |
+
+Taken from Dawnpeak running on a PC. The game shown in them belongs to its owners.
 
 ## What you need
 
